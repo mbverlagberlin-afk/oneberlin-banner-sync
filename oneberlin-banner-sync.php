@@ -2,7 +2,7 @@
 /**
  * Plugin Name: OneBerlin Banner-Sync
  * Description: Eigenständiges Plugin: holt Awin-Partner und aktuelle Angebote automatisch und zeigt sie als Werbebanner und verteilt sie per Shortcode und automatischer Platzierung auf der Seite.
- * Version: 1.0.0
+ * Version: 2.0.0
  * Author: OneBerlin Media
  * Text Domain: oneberlin-banner-sync
  * License: GPL-2.0-or-later
@@ -12,10 +12,50 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'OBBS_VERSION', '1.0.0' );
+define( 'OBBS_VERSION', '2.0.0' );
 define( 'OBBS_CPT', 'obbs_banner' );
 define( 'OBBS_OPT', 'obbs_settings' );
 define( 'OBBS_CRON', 'obbs_daily_sync' );
+
+/* ---------- Aktionen / Verkaufstage ---------- */
+
+function obbs_events() {
+	return array(
+		'weihnachten' => array( 'Weihnachten', '11-20', '12-26', 'weihnacht christmas xmas geschenk gift advent winter deko', '#b91c1c', '🎄 Weihnachts-Angebot' ),
+		'blackfriday' => array( 'Black Friday / Cyber Week', '11-15', '12-02', 'black friday cyber deal rabatt sale gutschein voucher', '#111827', '🏷️ Black-Friday-Deal' ),
+		'singles'     => array( 'Singles Day', '11-01', '11-11', 'singles day deal sale rabatt', '#be185d', '💝 Singles-Day-Deal' ),
+		'halloween'   => array( 'Halloween', '10-10', '10-31', 'halloween kostüm grusel süßigkeiten', '#c2410c', '🎃 Halloween-Aktion' ),
+		'schule'      => array( 'Schulstart', '08-10', '09-15', 'schule schulstart rucksack laptop school', '#1d4ed8', '🎒 Schulstart-Angebot' ),
+		'sommer'      => array( 'Sommer-Sale', '07-01', '08-31', 'sommer summer urlaub reise sale outdoor', '#0891b2', '☀️ Sommer-Angebot' ),
+		'muttertag'   => array( 'Mutter-/Vatertag', '04-28', '05-14', 'muttertag vatertag mutter vater geschenk blumen', '#7c3aed', '💐 Muttertags-Idee' ),
+		'ostern'      => array( 'Ostern', '03-20', '04-20', 'ostern easter ei hase frühling', '#16a34a', '🐣 Oster-Angebot' ),
+		'valentin'    => array( 'Valentinstag', '01-28', '02-14', 'valentin liebe love blumen schmuck geschenk', '#e11d48', '❤️ Valentinstags-Idee' ),
+		'neujahr'     => array( 'Neujahr / Silvester', '12-27', '01-08', 'silvester neujahr new year fitness vorsatz sale', '#0f766e', '🎆 Neujahrs-Angebot' ),
+	);
+}
+
+/** Aktive Aktionen: im Kalenderfenster oder erzwungen. */
+function obbs_active_events() {
+	$all   = obbs_events();
+	$on    = (array) obbs_opt( 'events' );
+	$force = obbs_opt( 'force_event' );
+	$today = current_time( 'm-d' );
+	$out   = array();
+	foreach ( $all as $k => $e ) {
+		if ( $force && $force === $k ) {
+			$out[ $k ] = $e;
+			continue;
+		}
+		if ( $force || ! in_array( $k, $on, true ) ) {
+			continue;
+		}
+		$in = $e[1] <= $e[2] ? ( $today >= $e[1] && $today <= $e[2] ) : ( $today >= $e[1] || $today <= $e[2] );
+		if ( $in ) {
+			$out[ $k ] = $e;
+		}
+	}
+	return $out;
+}
 
 /* ---------- Einstellungen ---------- */
 
@@ -28,6 +68,8 @@ function obbs_defaults() {
 		'auto_end'          => 1,
 		'auto_footer'       => 1,
 		'blocklist'         => '',
+		'events'            => array_keys( obbs_events() ),
+		'force_event'       => '',
 	);
 }
 
@@ -354,6 +396,13 @@ function obbs_pick() {
 			continue;
 		}
 		$sc = $b['promo'];
+		foreach ( obbs_active_events() as $e ) {
+			foreach ( explode( ' ', $e[3] ) as $w ) {
+				if ( strlen( $w ) >= 4 && false !== strpos( $b['kw'], $w ) ) {
+					$sc += 4;
+				}
+			}
+		}
 		foreach ( $ctx as $w ) {
 			if ( false !== strpos( $b['kw'], $w ) ) {
 				$sc += 2;
@@ -410,7 +459,17 @@ function obbs_render( $id ) {
 			. ( $text ? '<br><span style="font-size:.9em;color:#334155">' . esc_html( wp_trim_words( $text, 18 ) ) . '</span>' : '' )
 			. '<br>' . $a . '<strong>Zum Angebot &rarr;</strong></a></div></div>';
 	}
-	return '<div class="obbs-banner" style="margin:1.8em auto;max-width:760px;text-align:center">' . $body
+	$ribbon = '';
+	$kw     = strtolower( $name . ' ' . get_the_title( $id ) . ' ' . $text );
+	foreach ( obbs_active_events() as $e ) {
+		foreach ( explode( ' ', $e[3] ) as $w ) {
+			if ( strlen( $w ) >= 4 && false !== strpos( $kw, $w ) ) {
+				$ribbon = '<div style="display:inline-block;background:' . esc_attr( $e[4] ) . ';color:#fff;font-weight:700;font-size:13px;padding:5px 14px;border-radius:999px 999px 0 0">' . esc_html( $e[5] ) . '</div>';
+				break 2;
+			}
+		}
+	}
+	return '<div class="obbs-banner" style="margin:1.8em auto;max-width:760px;text-align:center">' . $ribbon . $body
 		. '<div style="font-size:11px;color:#6b7686;margin-top:4px">Werbung</div></div>';
 }
 
@@ -534,6 +593,9 @@ function obbs_page() {
 			$o['auto_after_para'] = absint( $_POST['auto_after_para'] ?? 0 );
 			$o['auto_end']        = empty( $_POST['auto_end'] ) ? 0 : 1;
 			$o['auto_footer']     = empty( $_POST['auto_footer'] ) ? 0 : 1;
+			$o['events']          = array_values( array_intersect( array_map( 'sanitize_key', (array) ( $_POST['events'] ?? array() ) ), array_keys( obbs_events() ) ) );
+			$fe                   = sanitize_key( $_POST['force_event'] ?? '' );
+			$o['force_event']     = isset( obbs_events()[ $fe ] ) ? $fe : '';
 			update_option( OBBS_OPT, $o );
 			$msgs[] = 'Gespeichert.';
 		} elseif ( 'sync' === $act ) {
@@ -556,6 +618,15 @@ function obbs_page() {
 	echo '<h2>Awin</h2><table class="form-table">';
 	echo '<tr><th>Publisher-ID</th><td><input name="awin_publisher_id" value="' . esc_attr( $o['awin_publisher_id'] ) . '"></td></tr>';
 	echo '<tr><th>API-Token</th><td><input type="password" name="awin_token" value="' . esc_attr( $o['awin_token'] ) . '" class="regular-text"><p class="description">ui.awin.com/awin-api</p></td></tr></table>';
+	echo '<h2>Aktionen &amp; Verkaufstage</h2><p>Angehakte Aktionen schalten sich im Kalenderfenster automatisch ein. Passende Angebote werden dann bevorzugt und gekennzeichnet.</p>';
+	foreach ( obbs_events() as $k => $e ) {
+		echo '<label style="display:block;margin:2px 0"><input type="checkbox" name="events[]" value="' . esc_attr( $k ) . '"' . checked( in_array( $k, (array) $o['events'], true ), true, false ) . '> ' . esc_html( $e[0] ) . ' <span style="color:#666">(' . esc_html( $e[1] . ' bis ' . $e[2] ) . ')</span></label>';
+	}
+	echo '<p>Jetzt erzwingen: <select name="force_event"><option value="">– nach Kalender –</option>';
+	foreach ( obbs_events() as $k => $e ) {
+		echo '<option value="' . esc_attr( $k ) . '"' . selected( $o['force_event'], $k, false ) . '>' . esc_html( $e[0] ) . '</option>';
+	}
+	echo '</select></p>';
 	echo '<h2>Ausschluss (optional)</h2><p>Begriffe, kommagetrennt. Passende Anbieter werden nicht angezeigt. Standardmäßig ist nichts gesperrt.</p><p><input class="large-text" name="blocklist" value="' . esc_attr( $o['blocklist'] ) . '"></p>';
 	echo '<h2>Automatische Platzierung</h2><table class="form-table">';
 	echo '<tr><th>Nach Absatz Nr.</th><td><input type="number" min="0" name="auto_after_para" value="' . esc_attr( $o['auto_after_para'] ) . '"> (0 = aus)</td></tr>';
