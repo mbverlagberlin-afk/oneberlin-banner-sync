@@ -1,7 +1,7 @@
 <?php
 /**
  * Plugin Name: OneBerlin Banner-Sync
- * Description: Pflegt Awin- und Partnershop-Banner automatisch ein und verteilt sie per Shortcode und automatischer Platzierung auf der Seite.
+ * Description: Eigenständiges Plugin: holt Awin-Partner und aktuelle Angebote automatisch und zeigt sie als Werbebanner und verteilt sie per Shortcode und automatischer Platzierung auf der Seite.
  * Version: 1.0.0
  * Author: OneBerlin Media
  * Text Domain: oneberlin-banner-sync
@@ -23,9 +23,6 @@ function obbs_defaults() {
 	return array(
 		'awin_publisher_id' => '',
 		'awin_token'        => '',
-		'ps_post_type'      => '',
-		'ps_link_meta'      => '',
-		'ps_image_meta'     => '',
 		'auto_after_para'   => 0,
 		'auto_size'         => '',
 		'auto_end'          => 0,
@@ -82,8 +79,30 @@ function obbs_upsert( $uid, $title, $meta ) {
 
 /* ---------- Quelle 1: Awin-API (Programme, Logos, Tracking-Links) ---------- */
 
+function obbs_publisher_id() {
+	$pid = trim( obbs_opt( 'awin_publisher_id' ) );
+	if ( $pid ) {
+		return $pid;
+	}
+	global $wpdb;
+	$rows = $wpdb->get_results( "SELECT option_value FROM {$wpdb->options} WHERE option_name LIKE '%awin%' LIMIT 50" );
+	foreach ( (array) $rows as $r ) {
+		$v = maybe_unserialize( $r->option_value );
+		$flat = is_array( $v ) ? $v : array( 'x' => $v );
+		array_walk_recursive( $flat, function ( $val, $key ) use ( &$pid ) {
+			if ( ! $pid && is_scalar( $val ) && preg_match( '/publisher|pub_?id|^aid$/i', (string) $key ) && preg_match( '/^\d{4,8}$/', (string) $val ) ) {
+				$pid = (string) $val;
+			}
+		} );
+		if ( $pid ) {
+			break;
+		}
+	}
+	return $pid;
+}
+
 function obbs_sync_awin() {
-	$pid   = trim( obbs_opt( 'awin_publisher_id' ) );
+	$pid   = obbs_publisher_id();
 	$token = trim( obbs_opt( 'awin_token' ) );
 	if ( ! $pid || ! $token ) {
 		return array( 'ok' => false, 'msg' => 'Awin-Publisher-ID oder API-Token fehlt.' );
@@ -117,7 +136,34 @@ function obbs_sync_awin() {
 			'text'     => sanitize_text_field( $p['primarySector'] ?? '' ),
 		) ) ? 1 : 0;
 	}
-	return array( 'ok' => true, 'msg' => $n . ' Awin-Partner synchronisiert.' );
+	$m = 0;
+	$pr = wp_remote_post(
+		'https://api.awin.com/publisher/' . rawurlencode( $pid ) . '/promotions',
+		array(
+			'timeout' => 30,
+			'headers' => array( 'Authorization' => 'Bearer ' . $token, 'Content-Type' => 'application/json' ),
+			'body'    => wp_json_encode( array( 'filters' => array( 'membership' => 'joined', 'status' => 'active' ), 'pagination' => array( 'page' => 1, 'pageSize' => 100 ) ) ),
+		)
+	);
+	if ( ! is_wp_error( $pr ) && 200 === wp_remote_retrieve_response_code( $pr ) ) {
+		$pd = json_decode( wp_remote_retrieve_body( $pr ), true );
+		foreach ( (array) ( $pd['data'] ?? array() ) as $o ) {
+			$link = $o['urlTracking'] ?? ( $o['url'] ?? '' );
+			if ( empty( $o['promotionId'] ) || ! $link ) {
+				continue;
+			}
+			$adv = $o['advertiser'] ?? array();
+			$m  += obbs_upsert( 'awin-promo-' . $o['promotionId'], sanitize_text_field( $o['title'] ?? 'Angebot' ), array(
+				'source'   => 'awin',
+				'type'     => 'card',
+				'merchant' => sanitize_text_field( ( $adv['name'] ?? '' ) . ': ' . ( $o['title'] ?? '' ) ),
+				'link'     => esc_url_raw( $link ),
+				'image'    => esc_url_raw( $adv['logoUrl'] ?? '' ),
+				'size'     => 'card',
+			) ) ? 1 : 0;
+		}
+	}
+	return array( 'ok' => true, 'msg' => $n . ' Awin-Partner und ' . $m . ' Angebote synchronisiert.' );
 }
 
 /* ---------- Quelle 2: Awin-Banner-Codes (aus Awin-Oberfläche einfügen / CSV) ---------- */
@@ -172,46 +218,10 @@ function obbs_import_awin_csv( $path ) {
 	return $n;
 }
 
-/* ---------- Quelle 3: Partnershop ---------- */
-
-function obbs_sync_partnershop() {
-	$pt = obbs_opt( 'ps_post_type' );
-	if ( ! $pt || ! post_type_exists( $pt ) ) {
-		return array( 'ok' => false, 'msg' => 'Partnershop-Inhaltstyp nicht gewählt.' );
-	}
-	$items = get_posts( array( 'post_type' => $pt, 'post_status' => 'publish', 'posts_per_page' => 200 ) );
-	$lm    = obbs_opt( 'ps_link_meta' );
-	$im    = obbs_opt( 'ps_image_meta' );
-	$n     = 0;
-	foreach ( $items as $p ) {
-		$link = $lm ? get_post_meta( $p->ID, $lm, true ) : '';
-		$img  = $im ? get_post_meta( $p->ID, $im, true ) : '';
-		if ( ! $img ) {
-			$img = get_the_post_thumbnail_url( $p->ID, 'medium' );
-		}
-		$data = apply_filters( 'obbs_partnershop_item', array( 'link' => $link, 'image' => $img ), $p );
-		if ( empty( $data['link'] ) ) {
-			continue;
-		}
-		$n += obbs_upsert( 'ps-' . $p->ID, $p->post_title, array(
-			'source'   => 'partnershop',
-			'type'     => 'card',
-			'merchant' => $p->post_title,
-			'link'     => esc_url_raw( $data['link'] ),
-			'image'    => esc_url_raw( (string) $data['image'] ),
-			'size'     => 'card',
-		) ) ? 1 : 0;
-	}
-	return array( 'ok' => true, 'msg' => $n . ' Partnershop-Einträge synchronisiert.' );
-}
-
 function obbs_sync_all() {
 	$out = array();
 	if ( obbs_opt( 'awin_token' ) ) {
 		$out[] = obbs_sync_awin()['msg'];
-	}
-	if ( obbs_opt( 'ps_post_type' ) ) {
-		$out[] = obbs_sync_partnershop()['msg'];
 	}
 	return $out;
 }
@@ -316,7 +326,7 @@ add_filter( 'the_content', function ( $content ) {
 /* ---------- Admin ---------- */
 
 add_action( 'admin_menu', function () {
-	add_management_page( 'Banner-Sync', 'Banner-Sync Einstellungen', 'manage_options', 'obbs', 'obbs_page' );
+	add_management_page( 'Banner-Sync', 'Partner-Banner', 'manage_options', 'obbs', 'obbs_page' );
 } );
 
 function obbs_page() {
@@ -328,7 +338,7 @@ function obbs_page() {
 		$act = sanitize_key( $_POST['obbs_action'] ?? '' );
 		if ( 'save' === $act ) {
 			$o = obbs_opt();
-			foreach ( array( 'awin_publisher_id', 'awin_token', 'ps_post_type', 'ps_link_meta', 'ps_image_meta', 'auto_size' ) as $k ) {
+			foreach ( array( 'awin_publisher_id', 'awin_token', 'auto_size' ) as $k ) {
 				$o[ $k ] = sanitize_text_field( wp_unslash( $_POST[ $k ] ?? '' ) );
 			}
 			$o['auto_after_para'] = absint( $_POST['auto_after_para'] ?? 0 );
@@ -346,7 +356,6 @@ function obbs_page() {
 		}
 	}
 	$o  = obbs_opt();
-	$pts = get_post_types( array( 'public' => true ), 'objects' );
 	echo '<div class="wrap"><h1>Banner-Sync</h1>';
 	foreach ( $msgs as $m ) {
 		echo '<div class="notice notice-success"><p>' . esc_html( $m ) . '</p></div>';
@@ -356,13 +365,6 @@ function obbs_page() {
 	echo '<h2>Awin</h2><table class="form-table">';
 	echo '<tr><th>Publisher-ID</th><td><input name="awin_publisher_id" value="' . esc_attr( $o['awin_publisher_id'] ) . '"></td></tr>';
 	echo '<tr><th>API-Token</th><td><input type="password" name="awin_token" value="' . esc_attr( $o['awin_token'] ) . '" class="regular-text"><p class="description">ui.awin.com/awin-api</p></td></tr></table>';
-	echo '<h2>Partnershop</h2><table class="form-table"><tr><th>Inhaltstyp</th><td><select name="ps_post_type"><option value="">– aus –</option>';
-	foreach ( $pts as $pt ) {
-		echo '<option value="' . esc_attr( $pt->name ) . '"' . selected( $o['ps_post_type'], $pt->name, false ) . '>' . esc_html( $pt->label . ' (' . $pt->name . ')' ) . '</option>';
-	}
-	echo '</select></td></tr>';
-	echo '<tr><th>Feld Link</th><td><input name="ps_link_meta" value="' . esc_attr( $o['ps_link_meta'] ) . '"></td></tr>';
-	echo '<tr><th>Feld Bild</th><td><input name="ps_image_meta" value="' . esc_attr( $o['ps_image_meta'] ) . '"><p class="description">Leer = Beitragsbild</p></td></tr></table>';
 	echo '<h2>Automatische Platzierung</h2><table class="form-table">';
 	echo '<tr><th>Nach Absatz Nr.</th><td><input type="number" min="0" name="auto_after_para" value="' . esc_attr( $o['auto_after_para'] ) . '"> (0 = aus)</td></tr>';
 	echo '<tr><th>Am Beitragsende</th><td><input type="checkbox" name="auto_end" value="1"' . checked( $o['auto_end'], 1, false ) . '></td></tr>';
