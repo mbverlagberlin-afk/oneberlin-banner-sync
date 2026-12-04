@@ -280,6 +280,9 @@ function obbs_pool() {
 	foreach ( get_posts( array( 'post_type' => OBBS_CPT, 'post_status' => 'publish', 'posts_per_page' => 500, 'fields' => 'ids' ) ) as $id ) {
 		$m  = get_post_meta( $id, '_obbs_merchant', true );
 		$kw = strtolower( $m . ' ' . get_the_title( $id ) . ' ' . get_post_meta( $id, '_obbs_text', true ) );
+		if ( preg_match( '/cannabis|hanf|seeds|samen|casino|wett|poker|gambling|erotik|sex|dating|tabak|vape|cbd|adult|dessous|pharma|potenz/u', $kw ) ) {
+			continue;
+		}
 		$pool[] = array(
 			'id'    => $id,
 			'brand' => strtolower( preg_replace( '/:.*/', '', $m ) ),
