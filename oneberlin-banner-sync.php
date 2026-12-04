@@ -2,7 +2,7 @@
 /**
  * Plugin Name: OneBerlin Banner-Sync
  * Description: Eigenständiges Plugin: holt Awin-Partner und aktuelle Angebote automatisch und zeigt sie als Werbebanner und verteilt sie per Shortcode und automatischer Platzierung auf der Seite.
- * Version: 2.0.0
+ * Version: 3.0.0
  * Author: OneBerlin Media
  * Text Domain: oneberlin-banner-sync
  * License: GPL-2.0-or-later
@@ -12,7 +12,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'OBBS_VERSION', '2.0.0' );
+define( 'OBBS_VERSION', '3.0.0' );
 define( 'OBBS_CPT', 'obbs_banner' );
 define( 'OBBS_OPT', 'obbs_settings' );
 define( 'OBBS_CRON', 'obbs_daily_sync' );
@@ -68,6 +68,10 @@ function obbs_defaults() {
 		'auto_end'          => 1,
 		'auto_footer'       => 1,
 		'blocklist'         => '',
+		'cards'             => 0,
+		'auto_popup'        => 1,
+		'auto_sticky'       => 1,
+		'auto_sky'          => 1,
 		'events'            => array_keys( obbs_events() ),
 		'force_event'       => '',
 	);
@@ -310,9 +314,82 @@ register_deactivation_hook( __FILE__, function () {
 	wp_clear_scheduled_hook( OBBS_CRON );
 } );
 
-/* ---------- Ausgabe: themenpassend, jeder Anbieter pro Seite nur einmal ---------- */
+/* ---------- Original-Banner aus Awin (Datei data/banners.txt) ---------- */
+
+function obbs_import_data() {
+	$f = __DIR__ . '/data/banners.txt';
+	if ( ! is_readable( $f ) ) {
+		return 0;
+	}
+	$hash = md5_file( $f );
+	if ( get_option( 'obbs_data_hash' ) === $hash ) {
+		return 0;
+	}
+	$pub  = obbs_publisher_id() ?: '3101188';
+	$adv  = array();
+	$seen = array();
+	$n    = 0;
+	foreach ( file( $f, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES ) as $line ) {
+		if ( '#' === $line[0] ) {
+			$p = explode( '|', substr( $line, 1 ) );
+			if ( count( $p ) >= 3 ) {
+				$adv[ $p[0] ] = array( $p[1], $p[2] );
+			}
+			continue;
+		}
+		$p = explode( '|', $line );
+		if ( count( $p ) < 7 ) {
+			continue;
+		}
+		list( $id, $a, $w, $h, $img, $title, $target ) = $p;
+		if ( ! preg_match( '#^https?://#', $img ) ) {
+			$img = 'https://a1.awin1.com/ads/awin/' . $img;
+		}
+		$link = 'https://www.awin1.com/cread.php?awinmid=' . (int) $a . '&awinaffid=' . rawurlencode( $pub ) . '&clickref=obbs&ued=' . rawurlencode( 'https://' . $target );
+		$name = $adv[ $a ][0] ?? $title;
+		$uid  = 'awin-cr-' . (int) $id;
+		$seen[] = $uid;
+		$n += obbs_upsert( $uid, sanitize_text_field( $title ), array(
+			'source'   => 'awin',
+			'type'     => 'image',
+			'merchant' => sanitize_text_field( $name ),
+			'link'     => esc_url_raw( $link ),
+			'image'    => esc_url_raw( $img ),
+			'size'     => (int) $w . 'x' . (int) $h,
+			'w'        => (int) $w,
+			'h'        => (int) $h,
+			'adv'      => (int) $a,
+			'text'     => sanitize_text_field( $title . ' ' . ( $adv[ $a ][1] ?? '' ) . ' ' . $target ),
+			'creative' => 1,
+		) ) ? 1 : 0;
+	}
+	foreach ( get_posts( array( 'post_type' => OBBS_CPT, 'post_status' => 'any', 'posts_per_page' => 1000, 'fields' => 'ids', 'meta_key' => '_obbs_creative', 'meta_value' => 1 ) ) as $pid ) {
+		if ( ! in_array( get_post_meta( $pid, '_obbs_uid', true ), $seen, true ) ) {
+			wp_delete_post( $pid, true );
+		}
+	}
+	update_option( 'obbs_data_hash', $hash );
+	delete_transient( 'obbs_pool' );
+	return $n;
+}
+
+/* ---------- Ausgabe: Original-Banner, themenpassend, jeder Anbieter pro Seite einmal ---------- */
 
 $GLOBALS['obbs_shown'] = array();
+
+function obbs_bucket( $w, $h ) {
+	if ( $w < 150 || $h < 40 ) {
+		return '';
+	}
+	$r = $w / max( 1, $h );
+	if ( $r >= 2.2 ) {
+		return 'wide';
+	}
+	if ( $h >= 450 && $r <= 0.6 ) {
+		return 'sky';
+	}
+	return $r >= 0.6 && $r <= 2.2 ? 'box' : '';
+}
 
 function obbs_pool() {
 	$pool = get_transient( 'obbs_pool' );
@@ -320,24 +397,36 @@ function obbs_pool() {
 		return $pool;
 	}
 	$pool = array();
-	foreach ( get_posts( array( 'post_type' => OBBS_CPT, 'post_status' => 'publish', 'posts_per_page' => 500, 'fields' => 'ids' ) ) as $id ) {
+	$has  = false;
+	foreach ( get_posts( array( 'post_type' => OBBS_CPT, 'post_status' => 'publish', 'posts_per_page' => 1000, 'fields' => 'ids' ) ) as $id ) {
+		$cr = (int) get_post_meta( $id, '_obbs_creative', true );
 		$m  = get_post_meta( $id, '_obbs_merchant', true );
 		$kw = strtolower( $m . ' ' . get_the_title( $id ) . ' ' . get_post_meta( $id, '_obbs_text', true ) );
 		$bl = trim( (string) obbs_opt( 'blocklist' ) );
 		if ( $bl ) {
-			$words = array_filter( array_map( 'trim', explode( ',', strtolower( $bl ) ) ) );
-			foreach ( $words as $w ) {
+			foreach ( array_filter( array_map( 'trim', explode( ',', strtolower( $bl ) ) ) ) as $w ) {
 				if ( false !== strpos( $kw, $w ) ) {
 					continue 2;
 				}
 			}
 		}
+		$w = (int) get_post_meta( $id, '_obbs_w', true );
+		$h = (int) get_post_meta( $id, '_obbs_h', true );
+		$has = $has || $cr;
 		$pool[] = array(
-			'id'    => $id,
-			'brand' => strtolower( preg_replace( '/:.*/', '', $m ) ),
-			'kw'    => $kw,
-			'promo' => (int) get_post_meta( $id, '_obbs_promo', true ),
+			'id'     => $id,
+			'brand'  => $cr ? 'adv' . (int) get_post_meta( $id, '_obbs_adv', true ) : strtolower( preg_replace( '/:.*/', '', $m ) ),
+			'kw'     => $kw,
+			'promo'  => (int) get_post_meta( $id, '_obbs_promo', true ),
+			'cr'     => $cr,
+			'bucket' => $cr ? obbs_bucket( $w, $h ) : 'card',
+			'h'      => $h,
 		);
+	}
+	if ( $has && ! obbs_opt( 'cards' ) ) {
+		$pool = array_values( array_filter( $pool, function ( $b ) {
+			return $b['cr'];
+		} ) );
 	}
 	set_transient( 'obbs_pool', $pool, HOUR_IN_SECONDS );
 	return $pool;
@@ -363,17 +452,17 @@ function obbs_context() {
 	}
 	$t   = strtolower( $t );
 	$map = array(
-		'reise|urlaub|hotel|flug|ferien|stadt|berlin' => 'travel reisen',
-		'mode|kleidung|schuh|jacke|shirt|style'         => 'fashion',
-		'technik|handy|laptop|computer|elektronik|smart|kamera|software|app' => 'electronics technology computing',
-		'haus|garten|küche|wohnen|möbel|deko'           => 'home garden furniture',
-		'essen|trinken|wein|kochen|rezept|lebensmittel' => 'food drink',
-		'sport|fitness|lauf|outdoor'                    => 'sport fitness',
-		'auto|fahrrad|bahn|bvg|verkehr'                 => 'automotive',
-		'gesundheit|beauty|pflege|kosmetik'             => 'health beauty',
-		'geld|sparen|bank|versicherung|karte|konto'     => 'finance insurance banking',
-		'buch|musik|film|spiel|radio|streaming|lied'    => 'entertainment media books music',
-		'weihnacht|geschenk|advent|angebot|rabatt'      => 'gift christmas voucher deal',
+		'reise|urlaub|hotel|flug|ferien|stadt|berlin'        => 'reise urlaub travel esim',
+		'mode|kleidung|schuh|jacke|shirt|style'              => 'mode fashion schuhe',
+		'technik|handy|laptop|computer|elektronik|smart|kamera|software|app' => 'technik electronics apple kamera computer',
+		'haus|garten|küche|wohnen|möbel|deko'                => 'haus garten wohnen möbel deko',
+		'essen|trinken|wein|kochen|rezept|lebensmittel|kaffee' => 'food trinken kaffee',
+		'sport|fitness|lauf|outdoor'                         => 'sport outdoor freizeit',
+		'auto|fahrrad|bahn|bvg|verkehr'                      => 'scooter e-bike verkehr mobilität',
+		'gesundheit|beauty|pflege|kosmetik'                  => 'gesundheit beauty pflege kosmetik parfum',
+		'geld|sparen|bank|versicherung|karte|konto'          => 'finanzen geld',
+		'buch|musik|film|spiel|radio|streaming|lied'         => 'audio video mikrofon kamera',
+		'schule|lernen|lehrer|bildung'                       => 'schule bildung lehrer',
 	);
 	foreach ( $map as $re => $add ) {
 		if ( preg_match( '/' . $re . '/u', $t ) ) {
@@ -386,12 +475,15 @@ function obbs_context() {
 	return $ctx;
 }
 
-/** Nächstes passendes Banner; Anbieter, die auf dieser Seite schon liefen, werden übersprungen. */
-function obbs_pick() {
+/** Nächstes passendes Banner (Format: wide | box | sky | ''), jeder Anbieter nur einmal je Seite. */
+function obbs_pick( $bucket = '', $max_h = 0 ) {
 	$ctx   = obbs_context();
 	$best  = array();
 	$score = -1;
 	foreach ( obbs_pool() as $b ) {
+		if ( ( $bucket && $b['bucket'] !== $bucket ) || ( $max_h && $b['h'] > $max_h ) ) {
+			continue;
+		}
 		if ( in_array( $b['brand'], $GLOBALS['obbs_shown'], true ) ) {
 			continue;
 		}
@@ -418,21 +510,20 @@ function obbs_pick() {
 	if ( ! $best ) {
 		return null;
 	}
-	$pick                  = $best[ array_rand( $best ) ];
+	$pick                    = $best[ array_rand( $best ) ];
 	$GLOBALS['obbs_shown'][] = $pick['brand'];
 	return $pick['id'];
 }
 
-function obbs_next() {
-	$id = obbs_pick();
+function obbs_next( $bucket = '', $max_h = 0 ) {
+	$id = obbs_pick( $bucket, $max_h );
 	return $id ? obbs_render( $id ) : '';
 }
 
-/** Alte Hilfsfunktion für den Shortcode (gleiche Logik, ohne Wiederholung). */
 function obbs_get_banners( $size = '', $source = '', $merchant = '', $count = 1 ) {
 	$ids = array();
 	for ( $i = 0; $i < max( 1, (int) $count ); $i++ ) {
-		$id = obbs_pick();
+		$id = obbs_pick( in_array( $size, array( 'wide', 'box', 'sky' ), true ) ? $size : '' );
 		if ( $id ) {
 			$ids[] = $id;
 		}
@@ -440,7 +531,7 @@ function obbs_get_banners( $size = '', $source = '', $merchant = '', $count = 1 
 	return $ids;
 }
 
-function obbs_render( $id ) {
+function obbs_render( $id, $wrap = true ) {
 	$link = get_post_meta( $id, '_obbs_link', true );
 	$img  = get_post_meta( $id, '_obbs_image', true );
 	$type = get_post_meta( $id, '_obbs_type', true );
@@ -451,11 +542,15 @@ function obbs_render( $id ) {
 	}
 	$a = '<a href="' . esc_url( $link ) . '" target="_blank" rel="sponsored noopener nofollow">';
 	if ( 'image' === $type && $img ) {
-		$body = $a . '<img src="' . esc_url( $img ) . '" alt="' . esc_attr( $name ) . '" loading="lazy" style="max-width:100%;height:auto"></a>';
+		$w   = (int) get_post_meta( $id, '_obbs_w', true );
+		$bk  = obbs_bucket( $w, (int) get_post_meta( $id, '_obbs_h', true ) );
+		$cap = array( 'wide' => 970, 'box' => 460, 'sky' => 300 );
+		$mw  = min( $w ?: 460, $cap[ $bk ] ?? 460 );
+		$body = $a . '<img src="' . esc_url( $img ) . '" alt="' . esc_attr( $name ) . '" loading="lazy" style="display:block;margin:0 auto;width:100%;max-width:' . (int) $mw . 'px;height:auto;border-radius:6px"></a>';
 	} else {
 		$body = '<div style="display:flex;align-items:center;gap:16px;padding:18px 20px;border:2px solid #1d4ed8;border-radius:14px;background:#f5f8ff;text-align:left">'
 			. ( $img ? $a . '<img src="' . esc_url( $img ) . '" alt="' . esc_attr( $name ) . '" loading="lazy" style="width:88px;height:88px;object-fit:contain;background:#fff;border-radius:10px"></a>' : '' )
-			. '<div><strong style="font-size:1.1em">' . esc_html( $name ) . '</strong>'
+			. '<div><strong>' . esc_html( $name ) . '</strong>'
 			. ( $text ? '<br><span style="font-size:.9em;color:#334155">' . esc_html( wp_trim_words( $text, 18 ) ) . '</span>' : '' )
 			. '<br>' . $a . '<strong>Zum Angebot &rarr;</strong></a></div></div>';
 	}
@@ -469,14 +564,14 @@ function obbs_render( $id ) {
 			}
 		}
 	}
-	return '<div class="obbs-banner" style="margin:1.8em auto;max-width:760px;text-align:center">' . $ribbon . $body
-		. '<div style="font-size:11px;color:#6b7686;margin-top:4px">Werbung</div></div>';
+	$inner = $ribbon . $body . '<div style="font-size:11px;color:#6b7686;margin-top:4px">Werbung</div>';
+	return $wrap ? '<div class="obbs-banner" style="margin:1.8em auto;max-width:980px;text-align:center">' . $inner . '</div>' : $inner;
 }
 
 add_shortcode( 'oneberlin_banner', function ( $atts ) {
-	$a   = shortcode_atts( array( 'count' => 1 ), $atts );
+	$a   = shortcode_atts( array( 'count' => 1, 'format' => '' ), $atts );
 	$out = '';
-	foreach ( obbs_get_banners( '', '', '', $a['count'] ) as $id ) {
+	foreach ( obbs_get_banners( $a['format'], '', '', $a['count'] ) as $id ) {
 		$out .= obbs_render( $id );
 	}
 	return $out;
@@ -489,14 +584,14 @@ function obbs_skip() {
 	return function_exists( 'is_cart' ) && ( is_cart() || is_checkout() || is_account_page() );
 }
 
-/* Oben, direkt unter dem Kopfbereich */
+/* Oben, direkt unter dem Kopfbereich: breites Banner */
 add_action( 'wp_body_open', function () {
 	if ( ! obbs_skip() ) {
-		echo obbs_next(); // phpcs:ignore WordPress.Security.EscapeOutput
+		echo obbs_next( 'wide' ); // phpcs:ignore WordPress.Security.EscapeOutput
 	}
 } );
 
-/* Im Inhalt: alle N Blöcke bzw. Absätze, am Ende nochmal */
+/* Im Inhalt: mittlere Banner alle N Blöcke bzw. Absätze, am Ende ein breites */
 add_filter( 'the_content', function ( $content ) {
 	if ( obbs_skip() || ! is_singular() || ! in_the_loop() || ! is_main_query() ) {
 		return $content;
@@ -513,7 +608,7 @@ add_filter( 'the_content', function ( $content ) {
 				continue;
 			}
 			if ( ++$c % $n === 0 && $k < $max ) {
-				$h = obbs_next();
+				$h = obbs_next( 'box' );
 				if ( $h ) {
 					$out .= "\n<!-- wp:html -->" . $h . "<!-- /wp:html -->\n";
 					$k++;
@@ -529,30 +624,68 @@ add_filter( 'the_content', function ( $content ) {
 		foreach ( $parts as $i => $part ) {
 			$out .= $part . ( $i < $last ? '</p>' : '' );
 			if ( $i < $last && ( $i + 1 ) % $n === 0 && $k < $max ) {
-				$out .= obbs_next();
+				$out .= obbs_next( 'box' );
 				$k++;
 			}
 		}
 		$content = $out;
 	}
-	return $content . obbs_next();
+	return $content . obbs_next( 'wide' );
 }, 8 );
 
-/* Shop: vor und nach der Produktliste, bei Einzelprodukten unter der Beschreibung */
+/* Shop */
 foreach ( array( 'woocommerce_before_shop_loop', 'woocommerce_after_shop_loop', 'woocommerce_after_single_product_summary' ) as $obbs_hook ) {
 	add_action( $obbs_hook, function () {
 		if ( ! obbs_skip() ) {
-			echo obbs_next(); // phpcs:ignore WordPress.Security.EscapeOutput
+			echo obbs_next( 'box' ); // phpcs:ignore WordPress.Security.EscapeOutput
 		}
 	}, 25 );
 }
 
-/* Vor dem Seitenende auf allen Seiten */
+/* Footer: Breites Banner, Klebeleiste, Seitenbanner, Pop-up */
 add_action( 'wp_footer', function () {
-	if ( ! obbs_skip() && obbs_opt( 'auto_footer' ) ) {
-		echo obbs_next(); // phpcs:ignore WordPress.Security.EscapeOutput
+	if ( obbs_skip() ) {
+		return;
 	}
-} );
+	echo obbs_next( 'wide' ); // phpcs:ignore WordPress.Security.EscapeOutput
+	$close = '<button type="button" class="obbs-x" aria-label="Schließen" style="position:absolute;top:-10px;right:-10px;width:28px;height:28px;border-radius:50%;border:0;background:#111;color:#fff;font-size:16px;line-height:28px;cursor:pointer">&times;</button>';
+	if ( obbs_opt( 'auto_sticky' ) ) {
+		$id = obbs_pick( 'wide', 100 );
+		if ( $id ) {
+			echo '<div class="obbs-sticky" data-k="sticky" style="position:fixed;left:0;right:0;bottom:0;z-index:9990;background:rgba(255,255,255,.96);box-shadow:0 -2px 12px rgba(0,0,0,.15);padding:6px 10px;display:none"><div style="position:relative;max-width:760px;margin:0 auto">' . $close . obbs_render( $id, false ) . '</div></div>'; // phpcs:ignore
+		}
+	}
+	if ( obbs_opt( 'auto_sky' ) ) {
+		$id = obbs_pick( 'sky' );
+		if ( $id ) {
+			echo '<div class="obbs-sky" data-k="sky" style="position:fixed;right:8px;top:120px;z-index:9980;width:160px;display:none"><div style="position:relative">' . $close . obbs_render( $id, false ) . '</div></div>'; // phpcs:ignore
+		}
+	}
+	if ( obbs_opt( 'auto_popup' ) ) {
+		$id = obbs_pick( 'box' );
+		if ( $id ) {
+			echo '<div class="obbs-pop" data-k="pop" style="position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;padding:16px"><div style="position:relative;background:#fff;border-radius:12px;padding:16px;max-width:520px;width:100%;text-align:center">' . $close . obbs_render( $id, false ) . '</div></div>'; // phpcs:ignore
+		}
+	}
+	?>
+<script>
+(function(){
+ function g(k){try{return localStorage.getItem('obbs_'+k)}catch(e){return null}}
+ function s(k){try{localStorage.setItem('obbs_'+k,Date.now())}catch(e){}}
+ function ok(k,ms){var t=g(k);return !t||Date.now()-t>ms;}
+ document.querySelectorAll('[data-k]').forEach(function(el){
+  var k=el.getAttribute('data-k'),x=el.querySelector('.obbs-x');
+  function hide(){el.style.display='none';s(k);}
+  if(x)x.addEventListener('click',hide);
+  if(k==='pop'){el.addEventListener('click',function(e){if(e.target===el)hide();});document.addEventListener('keydown',function(e){if(e.key==='Escape')hide();});
+   if(ok(k,864e5))setTimeout(function(){el.style.display='flex';},12000);}
+  else if(k==='sky'){if(ok(k,864e5)&&window.innerWidth>=1500)el.style.display='block';}
+  else{if(ok(k,36e5))el.style.display='block';}
+ });
+})();
+</script>
+	<?php
+}, 20 );
 
 add_action( 'init', function () {
 	if ( wp_doing_ajax() || is_admin() || get_transient( 'obbs_boot' ) ) {
@@ -562,6 +695,7 @@ add_action( 'init', function () {
 	if ( ! wp_next_scheduled( OBBS_CRON ) ) {
 		wp_schedule_event( time() + 60, 'daily', OBBS_CRON );
 	}
+	obbs_import_data();
 	if ( ! obbs_pool() ) {
 		obbs_sync_all();
 		delete_transient( 'obbs_pool' );
@@ -593,6 +727,9 @@ function obbs_page() {
 			$o['auto_after_para'] = absint( $_POST['auto_after_para'] ?? 0 );
 			$o['auto_end']        = empty( $_POST['auto_end'] ) ? 0 : 1;
 			$o['auto_footer']     = empty( $_POST['auto_footer'] ) ? 0 : 1;
+			foreach ( array( 'cards', 'auto_popup', 'auto_sticky', 'auto_sky' ) as $kk ) {
+				$o[ $kk ] = empty( $_POST[ $kk ] ) ? 0 : 1;
+			}
 			$o['events']          = array_values( array_intersect( array_map( 'sanitize_key', (array) ( $_POST['events'] ?? array() ) ), array_keys( obbs_events() ) ) );
 			$fe                   = sanitize_key( $_POST['force_event'] ?? '' );
 			$o['force_event']     = isset( obbs_events()[ $fe ] ) ? $fe : '';
@@ -631,6 +768,10 @@ function obbs_page() {
 	echo '<h2>Automatische Platzierung</h2><table class="form-table">';
 	echo '<tr><th>Nach Absatz Nr.</th><td><input type="number" min="0" name="auto_after_para" value="' . esc_attr( $o['auto_after_para'] ) . '"> (0 = aus)</td></tr>';
 	echo '<tr><th>Am Beitragsende</th><td><input type="checkbox" name="auto_end" value="1"' . checked( $o['auto_end'], 1, false ) . '></td></tr>';
+	echo '<tr><th>Pop-up (nach 12 s, 1x pro Tag)</th><td><input type="checkbox" name="auto_popup" value="1"' . checked( $o['auto_popup'], 1, false ) . '></td></tr>';
+	echo '<tr><th>Klebeleiste unten</th><td><input type="checkbox" name="auto_sticky" value="1"' . checked( $o['auto_sticky'], 1, false ) . '></td></tr>';
+	echo '<tr><th>Seitenbanner rechts (breite Bildschirme)</th><td><input type="checkbox" name="auto_sky" value="1"' . checked( $o['auto_sky'], 1, false ) . '></td></tr>';
+	echo '<tr><th>Logo-Karten statt Banner erlauben</th><td><input type="checkbox" name="cards" value="1"' . checked( $o['cards'], 1, false ) . '></td></tr>';
 	echo '<tr><th>Vor dem Seitenende (alle Seiten)</th><td><input type="checkbox" name="auto_footer" value="1"' . checked( $o['auto_footer'], 1, false ) . '></td></tr>';
 	echo '<tr><th>Größe</th><td><input name="auto_size" value="' . esc_attr( $o['auto_size'] ) . '" placeholder="z.B. 300x250 oder card"></td></tr></table>';
 	echo '<p><button class="button button-primary" name="obbs_action" value="save">Speichern</button> ';
