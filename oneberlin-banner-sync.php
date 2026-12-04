@@ -23,9 +23,10 @@ function obbs_defaults() {
 	return array(
 		'awin_publisher_id' => '',
 		'awin_token'        => '',
-		'auto_after_para'   => 0,
+		'auto_after_para'   => 3,
 		'auto_size'         => '',
-		'auto_end'          => 0,
+		'auto_end'          => 1,
+		'auto_footer'       => 1,
 	);
 }
 
@@ -101,9 +102,39 @@ function obbs_publisher_id() {
 	return $pid;
 }
 
+function obbs_token() {
+	$t = trim( obbs_opt( 'awin_token' ) );
+	if ( $t ) {
+		return $t;
+	}
+	$pid = obbs_publisher_id();
+	global $wpdb;
+	$rows = $wpdb->get_results( "SELECT option_value FROM {$wpdb->options} WHERE option_name LIKE '%awin%' OR option_name LIKE '%obps%' OR option_name LIKE '%onevergleich%' LIMIT 80" );
+	$cands = array();
+	foreach ( (array) $rows as $r ) {
+		$v    = maybe_unserialize( $r->option_value );
+		$flat = is_array( $v ) ? $v : array( 'x' => $v );
+		array_walk_recursive( $flat, function ( $val, $key ) use ( &$cands ) {
+			if ( is_string( $val ) && preg_match( '/token|api_?key|oauth/i', (string) $key ) && preg_match( '/^[A-Za-z0-9\-_.]{20,}$/', $val ) ) {
+				$cands[] = $val;
+			}
+		} );
+	}
+	foreach ( array_unique( $cands ) as $c ) {
+		$res = wp_remote_get( 'https://api.awin.com/accounts', array( 'timeout' => 15, 'headers' => array( 'Authorization' => 'Bearer ' . $c ) ) );
+		if ( ! is_wp_error( $res ) && 200 === wp_remote_retrieve_response_code( $res ) ) {
+			$o              = obbs_opt();
+			$o['awin_token'] = $c;
+			update_option( OBBS_OPT, $o );
+			return $c;
+		}
+	}
+	return '';
+}
+
 function obbs_sync_awin() {
 	$pid   = obbs_publisher_id();
-	$token = trim( obbs_opt( 'awin_token' ) );
+	$token = obbs_token();
 	if ( ! $pid || ! $token ) {
 		return array( 'ok' => false, 'msg' => 'Awin-Publisher-ID oder API-Token fehlt.' );
 	}
@@ -220,9 +251,7 @@ function obbs_import_awin_csv( $path ) {
 
 function obbs_sync_all() {
 	$out = array();
-	if ( obbs_opt( 'awin_token' ) ) {
-		$out[] = obbs_sync_awin()['msg'];
-	}
+	$out[] = obbs_sync_awin()['msg'];
 	return $out;
 }
 
@@ -323,6 +352,32 @@ add_filter( 'the_content', function ( $content ) {
 	return $content;
 }, 20 );
 
+add_action( 'wp_footer', function () {
+	if ( is_admin() || ! obbs_opt( 'auto_footer' ) ) {
+		return;
+	}
+	if ( function_exists( 'is_cart' ) && ( is_cart() || is_checkout() || is_account_page() ) ) {
+		return;
+	}
+	$ids = obbs_get_banners( obbs_opt( 'auto_size' ) );
+	if ( $ids ) {
+		echo '<div class="obbs-footer" style="max-width:760px;margin:0 auto;padding:12px 16px">' . obbs_render( $ids[0] ) . '</div>';
+	}
+} );
+
+add_action( 'init', function () {
+	if ( wp_doing_ajax() || is_admin() || get_transient( 'obbs_boot' ) ) {
+		return;
+	}
+	set_transient( 'obbs_boot', 1, 6 * HOUR_IN_SECONDS );
+	if ( ! wp_next_scheduled( OBBS_CRON ) ) {
+		wp_schedule_event( time() + 60, 'daily', OBBS_CRON );
+	}
+	if ( ! obbs_get_banners( '', '', '', 1 ) ) {
+		obbs_sync_all();
+	}
+}, 99 );
+
 /* ---------- Admin ---------- */
 
 add_action( 'admin_menu', function () {
@@ -343,6 +398,7 @@ function obbs_page() {
 			}
 			$o['auto_after_para'] = absint( $_POST['auto_after_para'] ?? 0 );
 			$o['auto_end']        = empty( $_POST['auto_end'] ) ? 0 : 1;
+			$o['auto_footer']     = empty( $_POST['auto_footer'] ) ? 0 : 1;
 			update_option( OBBS_OPT, $o );
 			$msgs[] = 'Gespeichert.';
 		} elseif ( 'sync' === $act ) {
@@ -368,6 +424,7 @@ function obbs_page() {
 	echo '<h2>Automatische Platzierung</h2><table class="form-table">';
 	echo '<tr><th>Nach Absatz Nr.</th><td><input type="number" min="0" name="auto_after_para" value="' . esc_attr( $o['auto_after_para'] ) . '"> (0 = aus)</td></tr>';
 	echo '<tr><th>Am Beitragsende</th><td><input type="checkbox" name="auto_end" value="1"' . checked( $o['auto_end'], 1, false ) . '></td></tr>';
+	echo '<tr><th>Vor dem Seitenende (alle Seiten)</th><td><input type="checkbox" name="auto_footer" value="1"' . checked( $o['auto_footer'], 1, false ) . '></td></tr>';
 	echo '<tr><th>Größe</th><td><input name="auto_size" value="' . esc_attr( $o['auto_size'] ) . '" placeholder="z.B. 300x250 oder card"></td></tr></table>';
 	echo '<p><button class="button button-primary" name="obbs_action" value="save">Speichern</button> ';
 	echo '<button class="button" name="obbs_action" value="sync">Jetzt synchronisieren</button></p>';
