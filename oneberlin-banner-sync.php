@@ -21,7 +21,7 @@ define( 'OBBS_CRON', 'obbs_daily_sync' );
 
 function obbs_events() {
 	return array(
-		'weihnachten' => array( 'Weihnachten', '11-20', '12-26', 'weihnacht christmas xmas geschenk gift advent winter deko', '#b91c1c', '🎄 Weihnachts-Angebot' ),
+		'weihnachten' => array( 'Weihnachten', '11-20', '12-26', 'weihnacht christmas xmas geschenk gift advent adventskalender santa festive winter deko', '#b91c1c', '🎄 Weihnachts-Angebot' ),
 		'blackfriday' => array( 'Black Friday / Cyber Week', '11-15', '12-02', 'black friday cyber deal rabatt sale gutschein voucher', '#111827', '🏷️ Black-Friday-Deal' ),
 		'singles'     => array( 'Singles Day', '11-01', '11-11', 'singles day deal sale rabatt', '#be185d', '💝 Singles-Day-Deal' ),
 		'halloween'   => array( 'Halloween', '10-10', '10-31', 'halloween kostüm grusel süßigkeiten', '#c2410c', '🎃 Halloween-Aktion' ),
@@ -478,10 +478,30 @@ function obbs_context() {
 
 /** Nächstes passendes Banner (Format: wide | box | sky | ''), jeder Anbieter nur einmal je Seite. */
 function obbs_pick( $bucket = '', $max_h = 0, $min_w = 0 ) {
-	$ctx   = obbs_context();
-	$best  = array();
-	$score = -1;
-	foreach ( obbs_pool() as $b ) {
+	$ctx    = obbs_context();
+	$best   = array();
+	$score  = -1;
+	$events = obbs_active_events();
+	$pool   = obbs_pool();
+	if ( $events ) {
+		$focus = array_values( array_filter( $pool, function ( $b ) use ( $events, $bucket, $max_h, $min_w ) {
+			if ( ( $bucket && $b['bucket'] !== $bucket ) || ( $max_h && $b['h'] > $max_h ) || ( $min_w && $b['w'] < $min_w ) || in_array( $b['brand'], $GLOBALS['obbs_shown'], true ) ) {
+				return false;
+			}
+			foreach ( $events as $e ) {
+				foreach ( explode( ' ', $e[3] ) as $w ) {
+					if ( strlen( $w ) >= 4 && false !== strpos( $b['kw'], $w ) ) {
+						return true;
+					}
+				}
+			}
+			return false;
+		} ) );
+		if ( $focus ) {
+			$pool = $focus;
+		}
+	}
+	foreach ( $pool as $b ) {
 		if ( ( $bucket && $b['bucket'] !== $bucket ) || ( $max_h && $b['h'] > $max_h ) || ( $min_w && $b['w'] < $min_w ) ) {
 			continue;
 		}
