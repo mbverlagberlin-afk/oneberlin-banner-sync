@@ -27,6 +27,7 @@ function obbs_defaults() {
 		'auto_size'         => '',
 		'auto_end'          => 1,
 		'auto_footer'       => 1,
+		'blocklist'         => '',
 	);
 }
 
@@ -280,8 +281,14 @@ function obbs_pool() {
 	foreach ( get_posts( array( 'post_type' => OBBS_CPT, 'post_status' => 'publish', 'posts_per_page' => 500, 'fields' => 'ids' ) ) as $id ) {
 		$m  = get_post_meta( $id, '_obbs_merchant', true );
 		$kw = strtolower( $m . ' ' . get_the_title( $id ) . ' ' . get_post_meta( $id, '_obbs_text', true ) );
-		if ( preg_match( '/cannabis|hanf|seeds|samen|casino|wett|poker|gambling|erotik|sex|dating|tabak|vape|cbd|adult|dessous|pharma|potenz/u', $kw ) ) {
-			continue;
+		$bl = trim( (string) obbs_opt( 'blocklist' ) );
+		if ( $bl ) {
+			$words = array_filter( array_map( 'trim', explode( ',', strtolower( $bl ) ) ) );
+			foreach ( $words as $w ) {
+				if ( false !== strpos( $kw, $w ) ) {
+					continue 2;
+				}
+			}
 		}
 		$pool[] = array(
 			'id'    => $id,
@@ -521,7 +528,7 @@ function obbs_page() {
 		$act = sanitize_key( $_POST['obbs_action'] ?? '' );
 		if ( 'save' === $act ) {
 			$o = obbs_opt();
-			foreach ( array( 'awin_publisher_id', 'awin_token', 'auto_size' ) as $k ) {
+			foreach ( array( 'awin_publisher_id', 'awin_token', 'auto_size', 'blocklist' ) as $k ) {
 				$o[ $k ] = sanitize_text_field( wp_unslash( $_POST[ $k ] ?? '' ) );
 			}
 			$o['auto_after_para'] = absint( $_POST['auto_after_para'] ?? 0 );
@@ -549,6 +556,7 @@ function obbs_page() {
 	echo '<h2>Awin</h2><table class="form-table">';
 	echo '<tr><th>Publisher-ID</th><td><input name="awin_publisher_id" value="' . esc_attr( $o['awin_publisher_id'] ) . '"></td></tr>';
 	echo '<tr><th>API-Token</th><td><input type="password" name="awin_token" value="' . esc_attr( $o['awin_token'] ) . '" class="regular-text"><p class="description">ui.awin.com/awin-api</p></td></tr></table>';
+	echo '<h2>Ausschluss (optional)</h2><p>Begriffe, kommagetrennt. Passende Anbieter werden nicht angezeigt. Standardmäßig ist nichts gesperrt.</p><p><input class="large-text" name="blocklist" value="' . esc_attr( $o['blocklist'] ) . '"></p>';
 	echo '<h2>Automatische Platzierung</h2><table class="form-table">';
 	echo '<tr><th>Nach Absatz Nr.</th><td><input type="number" min="0" name="auto_after_para" value="' . esc_attr( $o['auto_after_para'] ) . '"> (0 = aus)</td></tr>';
 	echo '<tr><th>Am Beitragsende</th><td><input type="checkbox" name="auto_end" value="1"' . checked( $o['auto_end'], 1, false ) . '></td></tr>';
