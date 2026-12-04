@@ -321,7 +321,7 @@ function obbs_import_data() {
 	if ( ! is_readable( $f ) ) {
 		return 0;
 	}
-	$hash = md5_file( $f );
+	$hash = md5_file( $f ) . OBBS_VERSION;
 	if ( get_option( 'obbs_data_hash' ) === $hash ) {
 		return 0;
 	}
@@ -715,14 +715,22 @@ add_action( 'wp_footer', function () {
 }, 20 );
 
 add_action( 'init', function () {
-	if ( wp_doing_ajax() || is_admin() || get_transient( 'obbs_boot' ) ) {
+	if ( wp_doing_ajax() ) {
+		return;
+	}
+	// Neue Banner-Datei oder neue Version: sofort einlesen.
+	if ( get_option( 'obbs_ver' ) !== OBBS_VERSION . '-' . ( is_readable( __DIR__ . '/data/banners.txt' ) ? md5_file( __DIR__ . '/data/banners.txt' ) : '' ) ) {
+		delete_transient( 'obbs_pool' );
+		obbs_import_data();
+		update_option( 'obbs_ver', OBBS_VERSION . '-' . ( is_readable( __DIR__ . '/data/banners.txt' ) ? md5_file( __DIR__ . '/data/banners.txt' ) : '' ) );
+	}
+	if ( is_admin() || get_transient( 'obbs_boot' ) ) {
 		return;
 	}
 	set_transient( 'obbs_boot', 1, 6 * HOUR_IN_SECONDS );
 	if ( ! wp_next_scheduled( OBBS_CRON ) ) {
 		wp_schedule_event( time() + 60, 'daily', OBBS_CRON );
 	}
-	obbs_import_data();
 	if ( ! obbs_pool() ) {
 		obbs_sync_all();
 		delete_transient( 'obbs_pool' );
