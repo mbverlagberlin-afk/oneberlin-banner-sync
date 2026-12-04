@@ -421,6 +421,7 @@ function obbs_pool() {
 			'cr'     => $cr,
 			'bucket' => $cr ? obbs_bucket( $w, $h ) : 'card',
 			'h'      => $h,
+			'w'      => $w,
 		);
 	}
 	if ( $has && ! obbs_opt( 'cards' ) ) {
@@ -476,12 +477,12 @@ function obbs_context() {
 }
 
 /** Nächstes passendes Banner (Format: wide | box | sky | ''), jeder Anbieter nur einmal je Seite. */
-function obbs_pick( $bucket = '', $max_h = 0 ) {
+function obbs_pick( $bucket = '', $max_h = 0, $min_w = 0 ) {
 	$ctx   = obbs_context();
 	$best  = array();
 	$score = -1;
 	foreach ( obbs_pool() as $b ) {
-		if ( ( $bucket && $b['bucket'] !== $bucket ) || ( $max_h && $b['h'] > $max_h ) ) {
+		if ( ( $bucket && $b['bucket'] !== $bucket ) || ( $max_h && $b['h'] > $max_h ) || ( $min_w && $b['w'] < $min_w ) ) {
 			continue;
 		}
 		if ( in_array( $b['brand'], $GLOBALS['obbs_shown'], true ) ) {
@@ -531,7 +532,7 @@ function obbs_get_banners( $size = '', $source = '', $merchant = '', $count = 1 
 	return $ids;
 }
 
-function obbs_render( $id, $wrap = true ) {
+function obbs_render( $id, $wrap = true, $cap_w = 0 ) {
 	$link = get_post_meta( $id, '_obbs_link', true );
 	$img  = get_post_meta( $id, '_obbs_image', true );
 	$type = get_post_meta( $id, '_obbs_type', true );
@@ -545,7 +546,7 @@ function obbs_render( $id, $wrap = true ) {
 		$w   = (int) get_post_meta( $id, '_obbs_w', true );
 		$bk  = obbs_bucket( $w, (int) get_post_meta( $id, '_obbs_h', true ) );
 		$cap = array( 'wide' => 970, 'box' => 460, 'sky' => 300 );
-		$mw  = min( $w ?: 460, $cap[ $bk ] ?? 460 );
+		$mw  = $cap_w ? min( $w ?: $cap_w, $cap_w ) : min( $w ?: 460, $cap[ $bk ] ?? 460 );
 		$body = $a . '<img src="' . esc_url( $img ) . '" alt="' . esc_attr( $name ) . '" loading="lazy" style="display:block;margin:0 auto;width:100%;max-width:' . (int) $mw . 'px;height:auto;border-radius:6px"></a>';
 	} else {
 		$body = '<div style="display:flex;align-items:center;gap:16px;padding:18px 20px;border:2px solid #1d4ed8;border-radius:14px;background:#f5f8ff;text-align:left">'
@@ -662,9 +663,12 @@ add_action( 'wp_footer', function () {
 		}
 	}
 	if ( obbs_opt( 'auto_popup' ) ) {
-		$id = obbs_pick( 'box' );
+		$id = obbs_pick( 'box', 0, 450 ) ?: obbs_pick( 'box' );
 		if ( $id ) {
-			echo '<div class="obbs-pop" data-k="pop" style="position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;padding:16px"><div style="position:relative;background:#fff;border-radius:12px;padding:16px;max-width:520px;width:100%;text-align:center">' . $close . obbs_render( $id, false ) . '</div></div>'; // phpcs:ignore
+			echo '<div class="obbs-pop" data-k="pop" role="dialog" aria-modal="true" style="position:fixed;inset:0;z-index:99999;background:rgba(10,18,40,.72);display:none;align-items:center;justify-content:center;padding:18px"><div style="position:relative;background:#fff;border-radius:16px;padding:26px 22px 16px;max-width:640px;width:100%;max-height:92vh;overflow:auto;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.45)">'
+				. '<button type="button" class="obbs-x" aria-label="Schließen" style="position:absolute;top:8px;right:8px;width:40px;height:40px;border-radius:50%;border:0;background:#0f172a;color:#fff;font-size:24px;line-height:40px;cursor:pointer">&times;</button>'
+				. obbs_render( $id, false, 600 )
+				. '<div style="margin-top:10px"><a href="#" class="obbs-skip" style="font-size:13px;color:#475569">Nein danke, weiter zur Seite</a></div></div></div>'; // phpcs:ignore
 		}
 	}
 	?>
@@ -677,8 +681,11 @@ add_action( 'wp_footer', function () {
   var k=el.getAttribute('data-k'),x=el.querySelector('.obbs-x');
   function hide(){el.style.display='none';s(k);}
   if(x)x.addEventListener('click',hide);
-  if(k==='pop'){el.addEventListener('click',function(e){if(e.target===el)hide();});document.addEventListener('keydown',function(e){if(e.key==='Escape')hide();});
-   if(ok(k,864e5))setTimeout(function(){el.style.display='flex';},12000);}
+  if(k==='pop'){el.addEventListener('click',function(e){if(e.target===el)hide();});var sk=el.querySelector('.obbs-skip');if(sk)sk.addEventListener('click',function(e){e.preventDefault();hide();});document.addEventListener('keydown',function(e){if(e.key==='Escape')hide();});
+   if(ok(k,864e5)&&!sessionStorage.getItem('obbs_pop_s')){var shown=false;function show(){if(shown)return;shown=true;try{sessionStorage.setItem('obbs_pop_s','1')}catch(e){}el.style.display='flex';}
+    var t0=Date.now();setTimeout(show,20000);
+    window.addEventListener('scroll',function(){if(Date.now()-t0>6000&&(window.scrollY+innerHeight)/document.documentElement.scrollHeight>0.5)show();},{passive:true});
+    document.addEventListener('mouseout',function(e){if(!e.relatedTarget&&e.clientY<5&&Date.now()-t0>6000)show();});}}
   else if(k==='sky'){if(ok(k,864e5)&&window.innerWidth>=1500)el.style.display='block';}
   else{if(ok(k,36e5))el.style.display='block';}
  });
